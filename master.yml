@@ -1,0 +1,96 @@
+name: Cluster Master
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest:
+        description: "Task manifest path"
+        required: true
+        default: "cluster/tasks.json"
+        type: string
+      max_workers:
+        description: "Number of registered worker slots (1-5)"
+        required: true
+        default: "5"
+        type: choice
+        options: ["1", "2", "3", "4", "5"]
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Master - validate and distribute
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      expected: ${{ steps.plan.outputs.expected }}
+      manifest: ${{ steps.plan.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - id: plan
+        env:
+          MANIFEST_INPUT: ${{ inputs.manifest }}
+          MAX_WORKERS: ${{ inputs.max_workers }}
+        run: python cluster/scripts/plan.py
+
+  workers:
+    name: Worker ${{ matrix.worker }} / ${{ matrix.run_id }}
+    needs: plan
+    if: needs.plan.outputs.expected != '0'
+    runs-on: ${{ matrix.runner_labels }}
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Execute assigned task
+        env:
+          RUN_ID: ${{ matrix.run_id }}
+          TASK_ID: ${{ matrix.task_id }}
+          WORKER_SLOT: ${{ matrix.worker }}
+          CLUSTER_WORKER_COUNT: ${{ inputs.max_workers }}
+          MANIFEST_PATH: ${{ needs.plan.outputs.manifest }}
+        run: python cluster/scripts/worker.py
+      - name: Upload result
+        if: always() && hashFiles('cluster/results/*.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: result-${{ matrix.run_id }}
+          path: cluster/results/${{ matrix.run_id }}.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  collect:
+    name: Master - collect results
+    needs: [plan, workers]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: result-*
+          path: cluster/downloaded
+          merge-multiple: true
+      - name: Build central report
+        env:
+          EXPECTED: ${{ needs.plan.outputs.expected }}
+          WORKERS_RESULT: ${{ needs.workers.result }}
+        run: python cluster/scripts/collect.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cluster-master-report
+          path: |
+            cluster/report/summary.json
+            cluster/report/summary.md
+          if-no-files-found: error
+          retention-days: 14
