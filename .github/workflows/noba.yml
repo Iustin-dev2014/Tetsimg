@@ -1,7 +1,7 @@
 
-name: NOVA-PERSISTENT-CLUSTER
+name: NOVA-CLUSTER-19-PRO
 
-run-name: "NOVA SESSION ${{ github.run_id }}"
+run-name: "NOVA PRO | Session ${{ github.run_id }}"
 
 on:
   workflow_dispatch:
@@ -12,14 +12,13 @@ permissions:
 
 jobs:
 
-  # Creeaza canalul comun de comunicare
   SETUP:
     runs-on: ubuntu-latest
     outputs:
       issue: ${{ steps.create.outputs.issue }}
 
     steps:
-      - name: Create cluster communication channel
+      - name: Create session channel
         id: create
         uses: actions/github-script@v7
         with:
@@ -27,12 +26,11 @@ jobs:
             const r = await github.rest.issues.create({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              title: `NOVA-SESSION-${context.runId}`,
-              body: `Private communication channel for NOVA session ${context.runId}.`
+              title: `NOVA-PRO-${context.runId}`,
+              body: `NOVA session ${context.runId}`
             });
             core.setOutput("issue", String(r.data.number));
 
-  # DASHBOARD + CLOUDFLARE
   DASHBOARD:
     needs: SETUP
     runs-on: ubuntu-latest
@@ -45,7 +43,7 @@ jobs:
       DASH_PASS: ${{ secrets.NOVA_DASHBOARD_PASSWORD }}
 
     steps:
-      - name: Install requirements
+      - name: Install dashboard dependencies
         run: |
           python3 -m venv .venv
           .venv/bin/pip install flask requests
@@ -56,7 +54,7 @@ jobs:
 
           sudo dpkg -i /tmp/cloudflared.deb
 
-      - name: Create dashboard
+      - name: Create dashboard application
         shell: bash
         run: |
           cat > dashboard.py <<'PY'
@@ -74,122 +72,251 @@ jobs:
 
           API = f"https://api.github.com/repos/{REPO}/issues/{ISSUE}/comments"
 
-          HEADERS = {
+          H = {
               "Authorization": f"Bearer {TOKEN}",
               "Accept": "application/vnd.github+json",
               "X-GitHub-Api-Version": "2022-11-28"
           }
 
-          def comments():
-              r = requests.get(API, headers=HEADERS, params={"per_page": 100}, timeout=20)
+          def get_comments():
+              r = requests.get(API, headers=H,
+                               params={"per_page": 100}, timeout=20)
               r.raise_for_status()
               return r.json()
 
-          def post(message):
-              r = requests.post(
-                  API, headers=HEADERS,
-                  json={"body": message}, timeout=20
-              )
+          def post(body):
+              r = requests.post(API, headers=H,
+                                json={"body": body}, timeout=20)
               r.raise_for_status()
 
           @app.before_request
-          def authentication():
-              auth = request.authorization
-              if not auth or auth.password != PASSWORD:
+          def auth():
+              a = request.authorization
+              if not a or a.username != "nova" or a.password != PASSWORD:
                   return Response(
-                      "Authentication required",
-                      401,
-                      {"WWW-Authenticate": 'Basic realm="NOVA Dashboard"'}
+                      "Authentication required", 401,
+                      {"WWW-Authenticate": 'Basic realm="NOVA PRO"'}
                   )
 
-          PAGE = """
+          PAGE = r"""
           <!doctype html>
           <html>
           <head>
           <meta name="viewport" content="width=device-width, initial-scale=1">
-          <title>NOVA Cluster</title>
+          <title>NOVA PRO</title>
           <style>
-          body{background:#101827;color:#e8eef8;font-family:Arial;
-          max-width:850px;margin:35px auto;padding:15px}
-          .card{background:#1d293b;padding:22px;border-radius:14px;margin:15px 0}
-          input,select,button{padding:13px;border-radius:8px;border:0;
-          margin:7px 0;width:100%;box-sizing:border-box;font-size:16px}
-          button{background:#2878e8;color:white;font-weight:bold;cursor:pointer}
-          .stop{background:#c83242}
-          pre{white-space:pre-wrap;overflow-wrap:anywhere}
+          *{box-sizing:border-box}
+          body{margin:0;background:#090e19;color:#edf3ff;
+          font-family:Inter,Arial,sans-serif}
+          main{max-width:1250px;margin:auto;padding:25px}
+          header{display:flex;justify-content:space-between;align-items:center;
+          flex-wrap:wrap;gap:12px}
+          h1{letter-spacing:2px;margin:8px 0}
+          .muted{color:#8e9bb3}
+          .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));
+          gap:12px;margin:20px 0}
+          .card{background:#131d2e;border:1px solid #25334b;
+          border-radius:14px;padding:17px;margin:12px 0}
+          .stat{font-size:30px;font-weight:800}
+          .workers{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));
+          gap:10px}
+          .worker{background:#101a2b;border:1px solid #2b3b56;
+          border-radius:12px;padding:13px}
+          .worker b{font-size:17px}
+          .online{color:#54e6a1}
+          .paused{color:#ffcb70}
+          .dead{color:#ff7585}
+          button,select,input,textarea{
+          background:#202e45;color:#edf3ff;border:1px solid #344966;
+          padding:12px;border-radius:9px;font-size:14px;width:100%;margin:5px 0}
+          button{cursor:pointer;background:#246ce0;border:0;font-weight:700}
+          button:hover{filter:brightness(1.15)}
+          .danger{background:#b52f45}
+          .secondary{background:#34445f}
+          textarea{min-height:110px;font-family:monospace}
+          .row{display:flex;gap:9px;flex-wrap:wrap}
+          .row>*{flex:1;min-width:120px}
+          pre{white-space:pre-wrap;overflow-wrap:anywhere;
+          background:#080d15;border-radius:9px;padding:13px;
+          max-height:350px;overflow:auto;color:#b9e8c9}
+          label{font-size:13px;color:#aab8cf}
+          .result{border:1px solid #34445f;padding:12px;
+          border-radius:10px;margin:10px 0}
+          .tag{font-size:11px;border-radius:20px;padding:4px 8px;
+          background:#263c59}
           </style>
           </head>
           <body>
-          <h1>⚡ NOVA CLUSTER</h1>
-          <p>Five Ubuntu workers — live session</p>
+          <main>
+          <header>
+            <div>
+              <h1>⚡ NOVA PRO</h1>
+              <div class="muted">Distributed Ubuntu command center · 19 workers</div>
+            </div>
+            <div class="tag">SESSION ACTIVE</div>
+          </header>
 
-          <div class="card">
-          <h2>Launch task</h2>
-          <form id="task">
-          <label>Task type</label>
-          <select name="type">
-          <option value="sum_squares">Distributed sum of squares</option>
-          <option value="prime_count">Distributed prime counting</option>
-          </select>
-
-          <label>Number of workers</label>
-          <select name="workers">
-          <option>1</option><option>2</option><option>3</option>
-          <option>4</option><option selected>5</option>
-          </select>
-
-          <label>Input number</label>
-          <input name="value" type="number" min="100" max="20000000"
-          value="1000000" required>
-
-          <button type="submit">RUN TASK</button>
-          </form>
-          <p id="message"></p>
+          <div class="grid">
+            <div class="card"><div class="stat" id="total">19</div>
+            <div class="muted">Total workers</div></div>
+            <div class="card"><div class="stat" id="online">0</div>
+            <div class="muted">Online</div></div>
+            <div class="card"><div class="stat" id="paused">0</div>
+            <div class="muted">Paused</div></div>
+            <div class="card"><div class="stat" id="retired">0</div>
+            <div class="muted">Retired</div></div>
           </div>
 
-          <div class="card">
-          <h2>Worker status and results</h2>
-          <pre id="status">Loading...</pre>
-          </div>
+          <section class="card">
+            <h2>Worker manager</h2>
+            <p class="muted">Selectează un worker pentru control individual.</p>
+            <div class="workers" id="workers"></div>
+            <div class="row" style="margin-top:15px">
+              <button onclick="control('pause')">PAUSE SELECTED</button>
+              <button onclick="control('resume')">START / RESUME</button>
+              <button class="danger" onclick="control('retire')">RETIRE SELECTED</button>
+            </div>
+            <button class="secondary" onclick="control('resume',true)">
+              RESUME ALL PAUSED
+            </button>
+          </section>
 
-          <div class="card">
-          <h2>Shutdown</h2>
-          <p>This ends the dashboard and all five worker jobs.</p>
-          <button class="stop" onclick="shutdown()">SHUTDOWN ALL</button>
-          </div>
+          <section class="card">
+            <h2>Command terminal</h2>
+            <p class="muted">Scrie o comandă shell. Se va executa pe mașinile selectate.</p>
+            <textarea id="command" placeholder="Exemplu: uname -a"></textarea>
+            <div class="row">
+              <button onclick="selectAll()">SELECT ALL</button>
+              <button class="secondary" onclick="clearSelection()">CLEAR SELECTION</button>
+            </div>
+            <button onclick="sendCommand()">SEND COMMAND</button>
+            <p id="message" class="muted"></p>
+          </section>
+
+          <section class="card">
+            <h2>Execution results</h2>
+            <div id="results" class="muted">Waiting for commands...</div>
+          </section>
+
+          <section class="card">
+            <h2>Cluster shutdown</h2>
+            <p class="muted">Închide toți workerii și dashboard-ul.</p>
+            <button class="danger" onclick="shutdown()">SHUTDOWN ALL</button>
+          </section>
+          </main>
 
           <script>
-          const msg=document.getElementById('message');
+          let state={};
 
-          document.getElementById('task').onsubmit=async e=>{
-            e.preventDefault();
-            msg.textContent='Sending task...';
-            const data=Object.fromEntries(new FormData(e.target));
-            const r=await fetch('/api/task',{
-              method:'POST',
+          async function api(path,body){
+            const r=await fetch(path,{
+              method:body?'POST':'GET',
               headers:{'Content-Type':'application/json'},
-              body:JSON.stringify(data)
+              body:body?JSON.stringify(body):undefined
             });
-            const j=await r.json();
-            msg.textContent=j.message || j.error;
-          };
+            return r.json();
+          }
 
-          async function refresh(){
-            try{
-              const r=await fetch('/api/status');
-              const j=await r.json();
-              document.getElementById('status').textContent=
-                JSON.stringify(j,null,2);
-            }catch(e){}
+          function selected(){
+            return [...document.querySelectorAll('.pick:checked')]
+              .map(x=>Number(x.value));
+          }
+
+          function selectAll(){
+            document.querySelectorAll('.pick').forEach(x=>x.checked=true);
+          }
+
+          function clearSelection(){
+            document.querySelectorAll('.pick').forEach(x=>x.checked=false);
+          }
+
+          async function control(action,all=false){
+            let ids=all?Array.from({length:19},(_,i)=>i+1):selected();
+            if(!ids.length){alert('Selectează cel puțin un worker.');return;}
+            if(action==='retire' && !confirm('Retire permanent selected workers?'))return;
+            const r=await api('/api/control',{action,workers:ids});
+            document.getElementById('message').textContent=r.message||r.error;
+            refresh();
+          }
+
+          async function sendCommand(){
+            const command=document.getElementById('command').value.trim();
+            const workers=selected();
+            if(!command){alert('Scrie o comandă.');return;}
+            if(!workers.length){alert('Selectează workerii.');return;}
+            if(!confirm('Execută această comandă pe '+workers.length+' worker(i)?'))return;
+            const r=await api('/api/command',{command,workers});
+            document.getElementById('message').textContent=r.message||r.error;
           }
 
           async function shutdown(){
-            if(!confirm('Stop all NOVA instances?'))return;
-            const r=await fetch('/api/shutdown',{method:'POST'});
-            msg.textContent='Shutdown command sent.';
+            if(!confirm('Oprești toate cele 19 instanțe și dashboard-ul?'))return;
+            const r=await api('/api/shutdown',{});
+            document.getElementById('message').textContent=r.message||r.error;
           }
 
-          setInterval(refresh,3000);
+          function renderWorkers(events){
+            const latest={};
+            for(const e of events){
+              if(e.kind==='heartbeat')latest[e.worker]=e;
+              if(e.kind==='control-state')latest[e.worker]=e;
+            }
+            const el=document.getElementById('workers');
+            el.innerHTML='';
+            let online=0,paused=0,retired=0;
+
+            for(let n=1;n<=19;n++){
+              const s=latest[n]||{};
+              let status=s.status||'starting';
+              if(status==='online')online++;
+              if(status==='paused')paused++;
+              if(status==='retired')retired++;
+
+              const div=document.createElement('div');
+              div.className='worker';
+              const label=document.createElement('label');
+              const check=document.createElement('input');
+              check.type='checkbox';check.className='pick';check.value=n;
+              label.append(check,document.createTextNode(' Select'));
+              const title=document.createElement('b');
+              title.textContent='WORKER '+n;
+              const p=document.createElement('p');
+              p.className=status==='online'?'online':status==='paused'?'paused':'dead';
+              p.textContent=status.toUpperCase();
+              div.append(title,label,p);
+              el.append(div);
+            }
+            document.getElementById('online').textContent=online;
+            document.getElementById('paused').textContent=paused;
+            document.getElementById('retired').textContent=retired;
+          }
+
+          function renderResults(events){
+            const results=events.filter(x=>x.kind==='result').reverse();
+            const el=document.getElementById('results');
+            el.innerHTML='';
+            if(!results.length){el.textContent='No results yet.';return;}
+            for(const x of results){
+              const d=document.createElement('div');d.className='result';
+              const h=document.createElement('b');
+              h.textContent='Worker '+x.worker+' · '+x.command_id;
+              const p=document.createElement('p');
+              p.textContent='Exit code: '+x.exit_code+' · '+x.duration+' sec';
+              const pre=document.createElement('pre');
+              pre.textContent=(x.stdout||'')+(x.stderr?'\n[STDERR]\n'+x.stderr:'');
+              d.append(h,p,pre);el.append(d);
+            }
+          }
+
+          async function refresh(){
+            try{
+              const j=await api('/api/status');
+              renderWorkers(j.events);
+              renderResults(j.events);
+            }catch(e){}
+          }
+
+          setInterval(refresh,10000);
           refresh();
           </script>
           </body>
@@ -200,86 +327,76 @@ jobs:
           def home():
               return PAGE
 
-          @app.post("/api/task")
-          def task():
-              data = request.get_json(force=True)
-
-              try:
-                  workers = int(data["workers"])
-                  value = int(data["value"])
-                  kind = data["type"]
-              except Exception:
-                  return jsonify(error="Invalid input"), 400
-
-              if workers < 1 or workers > 5:
-                  return jsonify(error="Workers must be 1-5"), 400
-
-              if value < 100 or value > 20000000:
-                  return jsonify(error="Input must be 100-20000000"), 400
-
-              if kind not in ("sum_squares", "prime_count"):
-                  return jsonify(error="Unsupported task"), 400
-
-              task_id = str(uuid.uuid4())
-
-              command = {
-                  "id": task_id,
-                  "type": kind,
-                  "workers": workers,
-                  "value": value
-              }
-
-              post("NOVA_TASK " + json.dumps(command))
-
-              return jsonify(
-                  message=f"Task {task_id} sent to {workers} workers."
-              )
-
           @app.get("/api/status")
           def status():
-              items = comments()
-              output = []
-
-              for item in items:
-                  body = item["body"]
-                  if body.startswith("NOVA_TASK ") or body.startswith("NOVA_RESULT "):
+              events=[]
+              for c in get_comments():
+                  body=c["body"]
+                  if body.startswith("NOVA_EVENT "):
                       try:
-                          output.append(json.loads(body.split(" ", 1)[1]))
+                          events.append(json.loads(body[11:]))
                       except Exception:
                           pass
+              return jsonify(events=events[-100:])
 
-              return jsonify(events=output[-100:])
+          @app.post("/api/command")
+          def command():
+              d=request.get_json(force=True)
+              cmd=str(d.get("command","")).strip()
+              ids=d.get("workers",[])
+              if not cmd or len(cmd)>2000:
+                  return jsonify(error="Invalid command"),400
+              if not isinstance(ids,list) or not ids or any(
+                  type(x)!=int or x<1 or x>19 for x in ids
+              ):
+                  return jsonify(error="Invalid worker selection"),400
+              cid=str(uuid.uuid4())
+              post("NOVA_CMD "+json.dumps({
+                  "id":cid,"command":cmd,"workers":ids
+              }))
+              return jsonify(message="Command queued: "+cid)
+
+          @app.post("/api/control")
+          def control():
+              d=request.get_json(force=True)
+              action=d.get("action")
+              ids=d.get("workers",[])
+              if action not in ("pause","resume","retire"):
+                  return jsonify(error="Invalid action"),400
+              if not isinstance(ids,list) or not ids or any(
+                  type(x)!=int or x<1 or x>19 for x in ids
+              ):
+                  return jsonify(error="Invalid worker selection"),400
+              post("NOVA_CONTROL "+json.dumps({
+                  "action":action,"workers":ids
+              }))
+              return jsonify(message=action.upper()+" command sent.")
 
           @app.post("/api/shutdown")
           def shutdown():
               post("NOVA_SHUTDOWN")
-              return jsonify(message="Shutdown requested")
+              return jsonify(message="Shutdown sent.")
 
-          server = make_server("0.0.0.0", 5000, app)
-          thread = threading.Thread(target=server.serve_forever)
-          thread.start()
+          server=make_server("0.0.0.0",5000,app)
+          threading.Thread(target=server.serve_forever,daemon=True).start()
 
-          print("NOVA dashboard is running.")
+          print("NOVA dashboard started.")
 
-          try:
-              while True:
-                  time.sleep(3)
-                  items = comments()
-                  if any(x["body"] == "NOVA_SHUTDOWN" for x in items):
-                      print("Shutdown received.")
-                      time.sleep(5)
-                      break
-          finally:
-              server.shutdown()
+          while True:
+              time.sleep(10)
+              if any(c["body"]=="NOVA_SHUTDOWN" for c in get_comments()):
+                  print("Shutdown received.")
+                  break
+
+          server.shutdown()
           PY
 
-      - name: Start dashboard and Cloudflare tunnel
+      - name: Start dashboard and Cloudflare
         shell: bash
         run: |
           set -e
-
           if [ -z "$DASH_PASS" ]; then
-            echo "NOVA_DASHBOARD_PASSWORD secret is missing."
+            echo "Missing NOVA_DASHBOARD_PASSWORD secret."
             exit 1
           fi
 
@@ -287,17 +404,13 @@ jobs:
           APP_PID=$!
 
           cloudflared tunnel --no-autoupdate \
-            --url http://127.0.0.1:5000 \
-            > tunnel.log 2>&1 &
+            --url http://127.0.0.1:5000 > tunnel.log 2>&1 &
           TUNNEL_PID=$!
 
-          echo "Waiting for Cloudflare URL..."
-
+          URL=""
           for i in $(seq 1 90); do
             URL=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' tunnel.log | head -1 || true)
-            if [ -n "$URL" ]; then
-              break
-            fi
+            [ -n "$URL" ] && break
             sleep 2
           done
 
@@ -308,28 +421,22 @@ jobs:
           fi
 
           {
-            echo "## NOVA CLUSTER ONLINE"
+            echo "## NOVA PRO ONLINE"
             echo ""
             echo "**Dashboard:** $URL"
             echo ""
             echo "**Username:** nova"
             echo ""
-            echo "**Password:** (the NOVA_DASHBOARD_PASSWORD repository secret)"
+            echo "**Password:** repository secret NOVA_DASHBOARD_PASSWORD"
             echo ""
-            echo "**Session:** $GITHUB_RUN_ID"
-            echo ""
-            echo "Keep this workflow running while using the cluster."
+            echo "**Workers:** 19"
           } >> "$GITHUB_STEP_SUMMARY"
 
           echo "Dashboard: $URL"
-          echo "Dashboard credentials: username nova; password is repository secret."
 
           wait "$APP_PID"
-
-          echo "Stopping Cloudflare tunnel..."
           kill "$TUNNEL_PID" 2>/dev/null || true
 
-  # CINCI WORKERI PORNESC IN PARALEL SI ASTEAPTA TASK-URI
   WORKERS:
     needs: SETUP
     runs-on: ubuntu-latest
@@ -337,9 +444,9 @@ jobs:
 
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 19
       matrix:
-        worker: [1, 2, 3, 4, 5]
+        worker: [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]
 
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -348,121 +455,160 @@ jobs:
       WORKER_ID: ${{ matrix.worker }}
 
     steps:
-      - name: Install Python
+      - name: Install worker dependencies
         run: |
           python3 -m venv .venv
           .venv/bin/pip install requests
 
-      - name: Start worker and wait for tasks
+      - name: Start worker
         shell: bash
         run: |
           cat > worker.py <<'PY'
-          import os, time, json, requests
-          from math import isqrt
+          import os, time, json, requests, subprocess
+          from datetime import datetime, timezone
 
-          TOKEN = os.environ["GH_TOKEN"]
-          REPO = os.environ["GH_REPO"]
-          ISSUE = os.environ["GH_ISSUE"]
-          W = int(os.environ["WORKER_ID"])
+          TOKEN=os.environ["GH_TOKEN"]
+          REPO=os.environ["GH_REPO"]
+          ISSUE=os.environ["GH_ISSUE"]
+          W=int(os.environ["WORKER_ID"])
 
-          API = f"https://api.github.com/repos/{REPO}/issues/{ISSUE}/comments"
-
-          H = {
-              "Authorization": f"Bearer {TOKEN}",
-              "Accept": "application/vnd.github+json",
-              "X-GitHub-Api-Version": "2022-11-28"
+          API=f"https://api.github.com/repos/{REPO}/issues/{ISSUE}/comments"
+          H={
+              "Authorization":f"Bearer {TOKEN}",
+              "Accept":"application/vnd.github+json",
+              "X-GitHub-Api-Version":"2022-11-28"
           }
 
-          seen = set()
+          paused=False
+          retired=False
+          seen=set()
+          last_heartbeat=0
 
           def comments():
-              r = requests.get(API, headers=H, params={"per_page": 100}, timeout=20)
+              r=requests.get(API,headers=H,params={"per_page":100},timeout=20)
               r.raise_for_status()
               return r.json()
 
-          def post(body):
-              r = requests.post(API, headers=H, json={"body": body}, timeout=20)
+          def post_event(data):
+              data["time"]=datetime.now(timezone.utc).isoformat()
+              r=requests.post(API,headers=H,
+                  json={"body":"NOVA_EVENT "+json.dumps(data)},timeout=20)
               r.raise_for_status()
 
-          def is_prime(n):
-              if n < 2:
-                  return False
-              if n % 2 == 0:
-                  return n == 2
-              for d in range(3, isqrt(n) + 1, 2):
-                  if n % d == 0:
-                      return False
-              return True
+          def control_state(status):
+              post_event({"kind":"control-state","worker":W,"status":status})
 
-          def execute(t):
-              value = t["value"]
-              count = t["workers"]
-              start = ((value * (W - 1)) // count) + 1
-              end = (value * W) // count
-
-              if t["type"] == "sum_squares":
-                  result = sum((i * i) % 9973 for i in range(start, end + 1))
-
-              elif t["type"] == "prime_count":
-                  result = sum(1 for i in range(start, end + 1) if is_prime(i))
-
-              else:
-                  raise ValueError("Unsupported task")
-
-              return {
-                  "task_id": t["id"],
-                  "worker": W,
-                  "range": [start, end],
-                  "partial_result": result
+          def run_command(command,cid):
+              start=time.time()
+              # Do not expose GitHub credentials to user-entered commands.
+              env={
+                  k:v for k,v in os.environ.items()
+                  if not any(x in k.upper() for x in (
+                      "TOKEN","PASSWORD","SECRET","CREDENTIAL"
+                  ))
               }
-
-          print(f"NOVA worker {W} online and waiting.")
-
-          while True:
+              env["HOME"]="/home/runner"
               try:
-                  items = comments()
+                  p=subprocess.run(
+                      ["bash","--noprofile","--norc","-c",command],
+                      capture_output=True,text=True,timeout=180,
+                      env=env,cwd="/home/runner"
+                  )
+                  out=p.stdout[-12000:]
+                  err=p.stderr[-12000:]
+                  code=p.returncode
+              except subprocess.TimeoutExpired as e:
+                  out=(e.stdout or "")
+                  err=(e.stderr or "")+"\nCOMMAND TIMED OUT after 180 seconds"
+                  code=124
+              except Exception as e:
+                  out=""
+                  err=str(e)
+                  code=1
 
-                  if any(x["body"] == "NOVA_SHUTDOWN" for x in items):
-                      print(f"Worker {W}: shutdown received.")
+              post_event({
+                  "kind":"result",
+                  "worker":W,
+                  "command_id":cid,
+                  "exit_code":code,
+                  "duration":round(time.time()-start,2),
+                  "stdout":out,
+                  "stderr":err
+              })
+
+          print(f"Worker {W} started.")
+          control_state("online")
+
+          while not retired:
+              try:
+                  items=comments()
+
+                  if any(x["body"]=="NOVA_SHUTDOWN" for x in items):
                       break
 
                   for item in items:
-                      body = item["body"]
+                      body=item["body"]
 
-                      if not body.startswith("NOVA_TASK "):
-                          continue
+                      if body.startswith("NOVA_CONTROL "):
+                          try:
+                              d=json.loads(body[len("NOVA_CONTROL "):])
+                          except Exception:
+                              continue
 
-                      try:
-                          t = json.loads(body.split(" ", 1)[1])
-                      except Exception:
-                          continue
+                          if W not in d.get("workers",[]):
+                              continue
 
-                      if t["id"] in seen:
-                          continue
+                          key=("control",item["id"])
+                          if key in seen:
+                              continue
+                          seen.add(key)
 
-                      if W > t["workers"]:
-                          continue
+                          action=d.get("action")
+                          if action=="pause":
+                              paused=True
+                              control_state("paused")
+                          elif action=="resume":
+                              paused=False
+                              control_state("online")
+                          elif action=="retire":
+                              retired=True
+                              control_state("retired")
+                              break
 
-                      seen.add(t["id"])
-                      print(f"Worker {W}: running {t['type']}")
+                      elif body.startswith("NOVA_CMD "):
+                          try:
+                              d=json.loads(body[len("NOVA_CMD "):])
+                          except Exception:
+                              continue
 
-                      try:
-                          result = execute(t)
-                          post("NOVA_RESULT " + json.dumps(result))
-                          print(json.dumps(result))
-                      except Exception as e:
-                          post("NOVA_RESULT " + json.dumps({
-                              "task_id": t["id"],
-                              "worker": W,
-                              "error": str(e)
-                          }))
+                          if W not in d.get("workers",[]):
+                              continue
 
-                  time.sleep(3)
+                          key=("command",d.get("id"))
+                          if key in seen:
+                              continue
+                          seen.add(key)
+
+                          if not paused and not retired:
+                              run_command(d["command"],d["id"])
+
+                  now=time.time()
+                  if now-last_heartbeat>60:
+                      if not paused and not retired:
+                          post_event({
+                              "kind":"heartbeat",
+                              "worker":W,
+                              "status":"online"
+                          })
+                      last_heartbeat=now
+
+                  time.sleep(30)
 
               except Exception as e:
-                  print("Worker polling error:", e)
-                  time.sleep(5)
+                  print("Worker polling error:",str(e))
+                  time.sleep(30)
 
+          control_state("retired")
           print(f"Worker {W} stopped.")
           PY
 
