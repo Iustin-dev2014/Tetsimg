@@ -1,0 +1,235 @@
+
+name: NOVA-DISTRIBUTED-CLUSTER
+
+run-name: "NOVA Cluster #${{ github.run_number }} - ID ${{ github.run_id }}"
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: nova-cluster-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+
+  # MASTER: genereaza proiectul si pregateste sarcinile
+  MASTER:
+    name: MASTER-GENERATOR
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Create project
+        shell: bash
+        run: |
+          mkdir -p cluster
+
+          cat > cluster/tasks.json <<'EOF'
+          {
+            "tasks": [
+              {"worker": 1, "type": "primes", "limit": 50000},
+              {"worker": 2, "type": "fibonacci", "count": 200000},
+              {"worker": 3, "type": "sorting", "count": 200000},
+              {"worker": 4, "type": "hashing", "count": 100000},
+              {"worker": 5, "type": "calculation", "count": 1000000}
+            ]
+          }
+          EOF
+
+          cat > cluster/worker.py <<'PY'
+          import sys
+          import json
+          import hashlib
+          import time
+          import random
+          from pathlib import Path
+
+          worker_id = int(sys.argv[1])
+
+          project = Path(__file__).parent
+          tasks = json.loads(
+              (project / "tasks.json").read_text()
+          )["tasks"]
+
+          task = next(
+              t for t in tasks if t["worker"] == worker_id
+          )
+
+          start = time.time()
+          result = {}
+
+          if task["type"] == "primes":
+              limit = task["limit"]
+              sieve = bytearray(b"\x01") * (limit + 1)
+              sieve[:2] = b"\x00\x00"
+
+              for p in range(2, int(limit ** 0.5) + 1):
+                  if sieve[p]:
+                      sieve[p*p:limit+1:p] = (
+                          b"\x00" * (((limit - p*p) // p) + 1)
+                      )
+
+              result["prime_count"] = sum(sieve)
+              result["limit"] = limit
+
+          elif task["type"] == "fibonacci":
+              a, b = 0, 1
+              count = task["count"]
+
+              for _ in range(count):
+                  a, b = b, (a + b) % 1000000007
+
+              result["iterations"] = count
+              result["final_value"] = a
+
+          elif task["type"] == "sorting":
+              count = task["count"]
+              random.seed(12345 + worker_id)
+              numbers = [
+                  random.randint(0, 10000000)
+                  for _ in range(count)
+              ]
+              numbers.sort()
+
+              result["sorted_count"] = len(numbers)
+              result["first_values"] = numbers[:5]
+
+          elif task["type"] == "hashing":
+              count = task["count"]
+              value = b"NOVA-DISTRIBUTED-CLUSTER"
+
+              for i in range(count):
+                  value = hashlib.sha256(
+                      value + str(i).encode()
+                  ).digest()
+
+              result["hash_iterations"] = count
+              result["final_hash"] = value.hex()
+
+          elif task["type"] == "calculation":
+              count = task["count"]
+              total = 0
+
+              for i in range(1, count + 1):
+                  total += (i * i) % 9973
+
+              result["iterations"] = count
+              result["total"] = total
+
+          result["worker"] = worker_id
+          result["task"] = task["type"]
+          result["seconds"] = round(time.time() - start, 3)
+
+          output = project / f"result-{worker_id}.json"
+          output.write_text(json.dumps(result, indent=2))
+
+          print(json.dumps(result, indent=2))
+          PY
+
+          cat > cluster/README.md <<'EOF'
+          # NOVA Distributed Cluster
+
+          Five GitHub-hosted Ubuntu workers.
+          Each worker receives a unique task.
+          Results are collected by the master job.
+          EOF
+
+      - name: Upload generated project
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-project-${{ github.run_id }}
+          path: cluster/
+          if-no-files-found: error
+          retention-days: 7
+
+  # CINCI WORKERI: cinci masini Ubuntu separate
+  WORKERS:
+    name: WORKER-${{ matrix.worker }}
+    needs: MASTER
+    runs-on: ubuntu-latest
+
+    strategy:
+      fail-fast: false
+      max-parallel: 5
+      matrix:
+        worker: [1, 2, 3, 4, 5]
+
+    steps:
+      - name: Download project
+        uses: actions/download-artifact@v4
+        with:
+          name: nova-project-${{ github.run_id }}
+          path: cluster
+
+      - name: Run assigned task
+        run: |
+          python3 cluster/worker.py ${{ matrix.worker }}
+
+      - name: Upload worker result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-result-${{ github.run_id }}-${{ matrix.worker }}
+          path: cluster/result-${{ matrix.worker }}.json
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # MASTER: aduna rezultatele celor cinci workeri
+  COLLECT:
+    name: MASTER-COLLECT-RESULTS
+    needs: [MASTER, WORKERS]
+    if: always() && needs.MASTER.result == 'success'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all worker results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: nova-result-${{ github.run_id }}-*
+          path: results
+          merge-multiple: true
+
+      - name: Create central report
+        shell: bash
+        run: |
+          mkdir -p report
+
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          files = sorted(Path("results").glob("result-*.json"))
+          collected = []
+
+          for file in files:
+              try:
+                  collected.append(json.loads(file.read_text()))
+              except Exception as error:
+                  print(f"Could not read {file}: {error}")
+
+          report = {
+              "cluster": "NOVA",
+              "workers_expected": 5,
+              "workers_completed": len(collected),
+              "results": collected
+          }
+
+          Path("report/cluster-report.json").write_text(
+              json.dumps(report, indent=2)
+          )
+
+          print(json.dumps(report, indent=2))
+          PY
+
+      - name: Upload central report
+        uses: actions/upload-artifact@v4
+        with:
+          name: nova-final-report-${{ github.run_id }}
+          path: report/
+          retention-days: 30
