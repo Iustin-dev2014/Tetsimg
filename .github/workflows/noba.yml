@@ -1,158 +1,339 @@
 
-name: NOVA-DISTRIBUTED-CLUSTER
+name: NOVA-PERSISTENT-CLUSTER
 
-run-name: "NOVA Cluster #${{ github.run_number }} - ID ${{ github.run_id }}"
+run-name: "NOVA SESSION ${{ github.run_id }}"
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
 
 permissions:
   contents: read
-  actions: write
-
-concurrency:
-  group: nova-cluster-${{ github.run_id }}
-  cancel-in-progress: false
+  issues: write
 
 jobs:
 
-  # MASTER: genereaza proiectul si pregateste sarcinile
-  MASTER:
-    name: MASTER-GENERATOR
+  # Creeaza canalul comun de comunicare
+  SETUP:
     runs-on: ubuntu-latest
+    outputs:
+      issue: ${{ steps.create.outputs.issue }}
 
     steps:
-      - name: Create project
+      - name: Create cluster communication channel
+        id: create
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const r = await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `NOVA-SESSION-${context.runId}`,
+              body: `Private communication channel for NOVA session ${context.runId}.`
+            });
+            core.setOutput("issue", String(r.data.number));
+
+  # DASHBOARD + CLOUDFLARE
+  DASHBOARD:
+    needs: SETUP
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      GH_ISSUE: ${{ needs.SETUP.outputs.issue }}
+      DASH_PASS: ${{ secrets.NOVA_DASHBOARD_PASSWORD }}
+
+    steps:
+      - name: Install requirements
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install flask requests
+
+          curl -L \
+            https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb \
+            -o /tmp/cloudflared.deb
+
+          sudo dpkg -i /tmp/cloudflared.deb
+
+      - name: Create dashboard
         shell: bash
         run: |
-          mkdir -p cluster
+          cat > dashboard.py <<'PY'
+          import os, json, time, uuid, threading
+          import requests
+          from flask import Flask, request, jsonify, Response
+          from werkzeug.serving import make_server
 
-          cat > cluster/tasks.json <<'EOF'
-          {
-            "tasks": [
-              {"worker": 1, "type": "primes", "limit": 50000},
-              {"worker": 2, "type": "fibonacci", "count": 200000},
-              {"worker": 3, "type": "sorting", "count": 200000},
-              {"worker": 4, "type": "hashing", "count": 100000},
-              {"worker": 5, "type": "calculation", "count": 1000000}
-            ]
+          app = Flask(__name__)
+
+          TOKEN = os.environ["GH_TOKEN"]
+          REPO = os.environ["GH_REPO"]
+          ISSUE = os.environ["GH_ISSUE"]
+          PASSWORD = os.environ["DASH_PASS"]
+
+          API = f"https://api.github.com/repos/{REPO}/issues/{ISSUE}/comments"
+
+          HEADERS = {
+              "Authorization": f"Bearer {TOKEN}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28"
           }
-          EOF
 
-          cat > cluster/worker.py <<'PY'
-          import sys
-          import json
-          import hashlib
-          import time
-          import random
-          from pathlib import Path
+          def comments():
+              r = requests.get(API, headers=HEADERS, params={"per_page": 100}, timeout=20)
+              r.raise_for_status()
+              return r.json()
 
-          worker_id = int(sys.argv[1])
+          def post(message):
+              r = requests.post(
+                  API, headers=HEADERS,
+                  json={"body": message}, timeout=20
+              )
+              r.raise_for_status()
 
-          project = Path(__file__).parent
-          tasks = json.loads(
-              (project / "tasks.json").read_text()
-          )["tasks"]
+          @app.before_request
+          def authentication():
+              auth = request.authorization
+              if not auth or auth.password != PASSWORD:
+                  return Response(
+                      "Authentication required",
+                      401,
+                      {"WWW-Authenticate": 'Basic realm="NOVA Dashboard"'}
+                  )
 
-          task = next(
-              t for t in tasks if t["worker"] == worker_id
-          )
+          PAGE = """
+          <!doctype html>
+          <html>
+          <head>
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>NOVA Cluster</title>
+          <style>
+          body{background:#101827;color:#e8eef8;font-family:Arial;
+          max-width:850px;margin:35px auto;padding:15px}
+          .card{background:#1d293b;padding:22px;border-radius:14px;margin:15px 0}
+          input,select,button{padding:13px;border-radius:8px;border:0;
+          margin:7px 0;width:100%;box-sizing:border-box;font-size:16px}
+          button{background:#2878e8;color:white;font-weight:bold;cursor:pointer}
+          .stop{background:#c83242}
+          pre{white-space:pre-wrap;overflow-wrap:anywhere}
+          </style>
+          </head>
+          <body>
+          <h1>⚡ NOVA CLUSTER</h1>
+          <p>Five Ubuntu workers — live session</p>
 
-          start = time.time()
-          result = {}
+          <div class="card">
+          <h2>Launch task</h2>
+          <form id="task">
+          <label>Task type</label>
+          <select name="type">
+          <option value="sum_squares">Distributed sum of squares</option>
+          <option value="prime_count">Distributed prime counting</option>
+          </select>
 
-          if task["type"] == "primes":
-              limit = task["limit"]
-              sieve = bytearray(b"\x01") * (limit + 1)
-              sieve[:2] = b"\x00\x00"
+          <label>Number of workers</label>
+          <select name="workers">
+          <option>1</option><option>2</option><option>3</option>
+          <option>4</option><option selected>5</option>
+          </select>
 
-              for p in range(2, int(limit ** 0.5) + 1):
-                  if sieve[p]:
-                      sieve[p*p:limit+1:p] = (
-                          b"\x00" * (((limit - p*p) // p) + 1)
-                      )
+          <label>Input number</label>
+          <input name="value" type="number" min="100" max="20000000"
+          value="1000000" required>
 
-              result["prime_count"] = sum(sieve)
-              result["limit"] = limit
+          <button type="submit">RUN TASK</button>
+          </form>
+          <p id="message"></p>
+          </div>
 
-          elif task["type"] == "fibonacci":
-              a, b = 0, 1
-              count = task["count"]
+          <div class="card">
+          <h2>Worker status and results</h2>
+          <pre id="status">Loading...</pre>
+          </div>
 
-              for _ in range(count):
-                  a, b = b, (a + b) % 1000000007
+          <div class="card">
+          <h2>Shutdown</h2>
+          <p>This ends the dashboard and all five worker jobs.</p>
+          <button class="stop" onclick="shutdown()">SHUTDOWN ALL</button>
+          </div>
 
-              result["iterations"] = count
-              result["final_value"] = a
+          <script>
+          const msg=document.getElementById('message');
 
-          elif task["type"] == "sorting":
-              count = task["count"]
-              random.seed(12345 + worker_id)
-              numbers = [
-                  random.randint(0, 10000000)
-                  for _ in range(count)
-              ]
-              numbers.sort()
+          document.getElementById('task').onsubmit=async e=>{
+            e.preventDefault();
+            msg.textContent='Sending task...';
+            const data=Object.fromEntries(new FormData(e.target));
+            const r=await fetch('/api/task',{
+              method:'POST',
+              headers:{'Content-Type':'application/json'},
+              body:JSON.stringify(data)
+            });
+            const j=await r.json();
+            msg.textContent=j.message || j.error;
+          };
 
-              result["sorted_count"] = len(numbers)
-              result["first_values"] = numbers[:5]
+          async function refresh(){
+            try{
+              const r=await fetch('/api/status');
+              const j=await r.json();
+              document.getElementById('status').textContent=
+                JSON.stringify(j,null,2);
+            }catch(e){}
+          }
 
-          elif task["type"] == "hashing":
-              count = task["count"]
-              value = b"NOVA-DISTRIBUTED-CLUSTER"
+          async function shutdown(){
+            if(!confirm('Stop all NOVA instances?'))return;
+            const r=await fetch('/api/shutdown',{method:'POST'});
+            msg.textContent='Shutdown command sent.';
+          }
 
-              for i in range(count):
-                  value = hashlib.sha256(
-                      value + str(i).encode()
-                  ).digest()
+          setInterval(refresh,3000);
+          refresh();
+          </script>
+          </body>
+          </html>
+          """
 
-              result["hash_iterations"] = count
-              result["final_hash"] = value.hex()
+          @app.get("/")
+          def home():
+              return PAGE
 
-          elif task["type"] == "calculation":
-              count = task["count"]
-              total = 0
+          @app.post("/api/task")
+          def task():
+              data = request.get_json(force=True)
 
-              for i in range(1, count + 1):
-                  total += (i * i) % 9973
+              try:
+                  workers = int(data["workers"])
+                  value = int(data["value"])
+                  kind = data["type"]
+              except Exception:
+                  return jsonify(error="Invalid input"), 400
 
-              result["iterations"] = count
-              result["total"] = total
+              if workers < 1 or workers > 5:
+                  return jsonify(error="Workers must be 1-5"), 400
 
-          result["worker"] = worker_id
-          result["task"] = task["type"]
-          result["seconds"] = round(time.time() - start, 3)
+              if value < 100 or value > 20000000:
+                  return jsonify(error="Input must be 100-20000000"), 400
 
-          output = project / f"result-{worker_id}.json"
-          output.write_text(json.dumps(result, indent=2))
+              if kind not in ("sum_squares", "prime_count"):
+                  return jsonify(error="Unsupported task"), 400
 
-          print(json.dumps(result, indent=2))
+              task_id = str(uuid.uuid4())
+
+              command = {
+                  "id": task_id,
+                  "type": kind,
+                  "workers": workers,
+                  "value": value
+              }
+
+              post("NOVA_TASK " + json.dumps(command))
+
+              return jsonify(
+                  message=f"Task {task_id} sent to {workers} workers."
+              )
+
+          @app.get("/api/status")
+          def status():
+              items = comments()
+              output = []
+
+              for item in items:
+                  body = item["body"]
+                  if body.startswith("NOVA_TASK ") or body.startswith("NOVA_RESULT "):
+                      try:
+                          output.append(json.loads(body.split(" ", 1)[1]))
+                      except Exception:
+                          pass
+
+              return jsonify(events=output[-100:])
+
+          @app.post("/api/shutdown")
+          def shutdown():
+              post("NOVA_SHUTDOWN")
+              return jsonify(message="Shutdown requested")
+
+          server = make_server("0.0.0.0", 5000, app)
+          thread = threading.Thread(target=server.serve_forever)
+          thread.start()
+
+          print("NOVA dashboard is running.")
+
+          try:
+              while True:
+                  time.sleep(3)
+                  items = comments()
+                  if any(x["body"] == "NOVA_SHUTDOWN" for x in items):
+                      print("Shutdown received.")
+                      time.sleep(5)
+                      break
+          finally:
+              server.shutdown()
           PY
 
-          cat > cluster/README.md <<'EOF'
-          # NOVA Distributed Cluster
+      - name: Start dashboard and Cloudflare tunnel
+        shell: bash
+        run: |
+          set -e
 
-          Five GitHub-hosted Ubuntu workers.
-          Each worker receives a unique task.
-          Results are collected by the master job.
-          EOF
+          if [ -z "$DASH_PASS" ]; then
+            echo "NOVA_DASHBOARD_PASSWORD secret is missing."
+            exit 1
+          fi
 
-      - name: Upload generated project
-        uses: actions/upload-artifact@v4
-        with:
-          name: nova-project-${{ github.run_id }}
-          path: cluster/
-          if-no-files-found: error
-          retention-days: 7
+          .venv/bin/python dashboard.py > dashboard.log 2>&1 &
+          APP_PID=$!
 
-  # CINCI WORKERI: cinci masini Ubuntu separate
+          cloudflared tunnel --no-autoupdate \
+            --url http://127.0.0.1:5000 \
+            > tunnel.log 2>&1 &
+          TUNNEL_PID=$!
+
+          echo "Waiting for Cloudflare URL..."
+
+          for i in $(seq 1 90); do
+            URL=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' tunnel.log | head -1 || true)
+            if [ -n "$URL" ]; then
+              break
+            fi
+            sleep 2
+          done
+
+          if [ -z "$URL" ]; then
+            cat tunnel.log
+            kill "$APP_PID" "$TUNNEL_PID" 2>/dev/null || true
+            exit 1
+          fi
+
+          {
+            echo "## NOVA CLUSTER ONLINE"
+            echo ""
+            echo "**Dashboard:** $URL"
+            echo ""
+            echo "**Username:** nova"
+            echo ""
+            echo "**Password:** (the NOVA_DASHBOARD_PASSWORD repository secret)"
+            echo ""
+            echo "**Session:** $GITHUB_RUN_ID"
+            echo ""
+            echo "Keep this workflow running while using the cluster."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          echo "Dashboard: $URL"
+          echo "Dashboard credentials: username nova; password is repository secret."
+
+          wait "$APP_PID"
+
+          echo "Stopping Cloudflare tunnel..."
+          kill "$TUNNEL_PID" 2>/dev/null || true
+
+  # CINCI WORKERI PORNESC IN PARALEL SI ASTEAPTA TASK-URI
   WORKERS:
-    name: WORKER-${{ matrix.worker }}
-    needs: MASTER
+    needs: SETUP
     runs-on: ubuntu-latest
+    timeout-minutes: 360
 
     strategy:
       fail-fast: false
@@ -160,76 +341,129 @@ jobs:
       matrix:
         worker: [1, 2, 3, 4, 5]
 
-    steps:
-      - name: Download project
-        uses: actions/download-artifact@v4
-        with:
-          name: nova-project-${{ github.run_id }}
-          path: cluster
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      GH_ISSUE: ${{ needs.SETUP.outputs.issue }}
+      WORKER_ID: ${{ matrix.worker }}
 
-      - name: Run assigned task
+    steps:
+      - name: Install Python
         run: |
-          python3 cluster/worker.py ${{ matrix.worker }}
+          python3 -m venv .venv
+          .venv/bin/pip install requests
 
-      - name: Upload worker result
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: nova-result-${{ github.run_id }}-${{ matrix.worker }}
-          path: cluster/result-${{ matrix.worker }}.json
-          if-no-files-found: ignore
-          retention-days: 7
-
-  # MASTER: aduna rezultatele celor cinci workeri
-  COLLECT:
-    name: MASTER-COLLECT-RESULTS
-    needs: [MASTER, WORKERS]
-    if: always() && needs.MASTER.result == 'success'
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Download all worker results
-        uses: actions/download-artifact@v4
-        with:
-          pattern: nova-result-${{ github.run_id }}-*
-          path: results
-          merge-multiple: true
-
-      - name: Create central report
+      - name: Start worker and wait for tasks
         shell: bash
         run: |
-          mkdir -p report
+          cat > worker.py <<'PY'
+          import os, time, json, requests
+          from math import isqrt
 
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
+          TOKEN = os.environ["GH_TOKEN"]
+          REPO = os.environ["GH_REPO"]
+          ISSUE = os.environ["GH_ISSUE"]
+          W = int(os.environ["WORKER_ID"])
 
-          files = sorted(Path("results").glob("result-*.json"))
-          collected = []
+          API = f"https://api.github.com/repos/{REPO}/issues/{ISSUE}/comments"
 
-          for file in files:
-              try:
-                  collected.append(json.loads(file.read_text()))
-              except Exception as error:
-                  print(f"Could not read {file}: {error}")
-
-          report = {
-              "cluster": "NOVA",
-              "workers_expected": 5,
-              "workers_completed": len(collected),
-              "results": collected
+          H = {
+              "Authorization": f"Bearer {TOKEN}",
+              "Accept": "application/vnd.github+json",
+              "X-GitHub-Api-Version": "2022-11-28"
           }
 
-          Path("report/cluster-report.json").write_text(
-              json.dumps(report, indent=2)
-          )
+          seen = set()
 
-          print(json.dumps(report, indent=2))
+          def comments():
+              r = requests.get(API, headers=H, params={"per_page": 100}, timeout=20)
+              r.raise_for_status()
+              return r.json()
+
+          def post(body):
+              r = requests.post(API, headers=H, json={"body": body}, timeout=20)
+              r.raise_for_status()
+
+          def is_prime(n):
+              if n < 2:
+                  return False
+              if n % 2 == 0:
+                  return n == 2
+              for d in range(3, isqrt(n) + 1, 2):
+                  if n % d == 0:
+                      return False
+              return True
+
+          def execute(t):
+              value = t["value"]
+              count = t["workers"]
+              start = ((value * (W - 1)) // count) + 1
+              end = (value * W) // count
+
+              if t["type"] == "sum_squares":
+                  result = sum((i * i) % 9973 for i in range(start, end + 1))
+
+              elif t["type"] == "prime_count":
+                  result = sum(1 for i in range(start, end + 1) if is_prime(i))
+
+              else:
+                  raise ValueError("Unsupported task")
+
+              return {
+                  "task_id": t["id"],
+                  "worker": W,
+                  "range": [start, end],
+                  "partial_result": result
+              }
+
+          print(f"NOVA worker {W} online and waiting.")
+
+          while True:
+              try:
+                  items = comments()
+
+                  if any(x["body"] == "NOVA_SHUTDOWN" for x in items):
+                      print(f"Worker {W}: shutdown received.")
+                      break
+
+                  for item in items:
+                      body = item["body"]
+
+                      if not body.startswith("NOVA_TASK "):
+                          continue
+
+                      try:
+                          t = json.loads(body.split(" ", 1)[1])
+                      except Exception:
+                          continue
+
+                      if t["id"] in seen:
+                          continue
+
+                      if W > t["workers"]:
+                          continue
+
+                      seen.add(t["id"])
+                      print(f"Worker {W}: running {t['type']}")
+
+                      try:
+                          result = execute(t)
+                          post("NOVA_RESULT " + json.dumps(result))
+                          print(json.dumps(result))
+                      except Exception as e:
+                          post("NOVA_RESULT " + json.dumps({
+                              "task_id": t["id"],
+                              "worker": W,
+                              "error": str(e)
+                          }))
+
+                  time.sleep(3)
+
+              except Exception as e:
+                  print("Worker polling error:", e)
+                  time.sleep(5)
+
+          print(f"Worker {W} stopped.")
           PY
 
-      - name: Upload central report
-        uses: actions/upload-artifact@v4
-        with:
-          name: nova-final-report-${{ github.run_id }}
-          path: report/
-          retention-days: 30
+          .venv/bin/python worker.py
